@@ -384,3 +384,236 @@ func TestWireHandler(t *testing.T) {
 
 	assert.Equal(t, "!!! HELLO !!!", s.Shout(context.Background(), "hello"))
 }
+
+func TestProviderFuncWithoutResults(t *testing.T) {
+	di := picodi.New()
+	err := di.Providers(func() {})
+	require.Error(t, err)
+}
+
+func TestNilArguments(t *testing.T) {
+	di := picodi.New()
+	require.Error(t, di.Providers(nil))
+	require.Error(t, di.NamedProvider("nil", nil))
+
+	_, err := di.GetByType(nil)
+	require.Error(t, err)
+
+	var bar *Bar
+	require.Error(t, di.Wire(bar))
+}
+
+func TestWireFuncReturningError(t *testing.T) {
+	di := picodi.New()
+	require.NoError(t, di.Providers(NewMessage))
+
+	err := di.Wire(func(m Message) error {
+		return nil
+	})
+	require.NoError(t, err)
+
+	err = di.Wire(func(m Message) error {
+		return errGrumpy
+	})
+	require.ErrorIs(t, err, errGrumpy)
+
+	err = di.Wire(func(m Message) string {
+		return ""
+	})
+	require.Error(t, err)
+}
+
+func TestGetInterfaceByType(t *testing.T) {
+	di := picodi.New()
+	require.NoError(t, di.Providers(NewMessage, NewGreeter))
+
+	g, err := picodi.GetByType[Greeter](di)
+	require.NoError(t, err)
+	require.Equal(t, Message("Hi there!"), g.Greet())
+
+	_, err = picodi.GetByType[Namer](di)
+	require.ErrorIs(t, err, picodi.ErrProviderNotFound)
+}
+
+func TestPlainFuncAsClean(t *testing.T) {
+	di := picodi.New()
+	cleaned := 0
+	err := di.Providers(func() (Message, func()) {
+		return "hi", func() { cleaned++ }
+	})
+	require.NoError(t, err)
+
+	_, err = picodi.GetByType[Message](di)
+	require.NoError(t, err)
+
+	di.Destroy()
+	require.Equal(t, 1, cleaned)
+}
+
+type Wired struct {
+	Message Message `wire:""`
+}
+
+type WiredHolder struct {
+	Wired Wired `wire:""`
+}
+
+func TestStructValueProviderIsWired(t *testing.T) {
+	di := picodi.New()
+	require.NoError(t, di.Providers(NewMessage, Wired{}))
+
+	var holder WiredHolder
+	require.NoError(t, di.DryRun(&holder))
+	require.NoError(t, di.Wire(&holder))
+	require.Equal(t, Message("Hi there!"), holder.Wired.Message)
+}
+
+func NewNilGreeter() Greeter {
+	return nil
+}
+
+type GreeterHolder struct {
+	Greeter Greeter `wire:""`
+}
+
+func TestNilInterfaceProvider(t *testing.T) {
+	di := picodi.New()
+	require.NoError(t, di.Providers(NewNilGreeter))
+	require.NoError(t, di.NamedProvider("greeter", NewNilGreeter))
+
+	var holder GreeterHolder
+	require.NoError(t, di.DryRun(&holder))
+	require.NoError(t, di.Wire(&holder))
+	require.Nil(t, holder.Greeter)
+
+	fn := func(g Greeter, m map[picodi.Named]Greeter) {
+		require.Nil(t, g)
+		require.Len(t, m, 1)
+	}
+	require.NoError(t, di.DryRun(fn))
+	require.NoError(t, di.Wire(fn))
+}
+
+type Mismatch struct {
+	Message Message `wire:"number"`
+}
+
+func TestTypeMismatch(t *testing.T) {
+	di := picodi.New()
+	require.NoError(t, di.NamedProvider("number", 1))
+
+	var m Mismatch
+	require.Error(t, di.DryRun(&m))
+	require.Error(t, di.Wire(&m))
+}
+
+type DryTarget struct {
+	Message   Message `wire:""`
+	afterWire bool
+}
+
+func (d *DryTarget) AfterWire() (picodi.Clean, error) {
+	d.afterWire = true
+	return nil, nil
+}
+
+func TestDryRunHasNoSideEffects(t *testing.T) {
+	di := picodi.New()
+	calls := 0
+	require.NoError(t, di.Providers(func() Message {
+		calls++
+		return "hi"
+	}))
+	provided := &DryTarget{}
+	require.NoError(t, di.Providers(provided))
+
+	target := DryTarget{Message: "untouched"}
+	err := di.DryRun(func(d *DryTarget) {})
+	require.NoError(t, err)
+	require.NoError(t, di.DryRun(&target))
+
+	require.Equal(t, 0, calls)
+	require.Equal(t, Message("untouched"), target.Message)
+	require.False(t, target.afterWire)
+	require.False(t, provided.afterWire)
+}
+
+type Deep struct {
+	Missing *Level3 `wire:""`
+}
+
+func TestDryRunChecksFieldsOfProvidedPointers(t *testing.T) {
+	di := picodi.New()
+	require.NoError(t, di.Providers(func() *Deep { return &Deep{} }))
+
+	err := di.DryRun(func(d *Deep) {})
+	require.ErrorIs(t, err, picodi.ErrProviderNotFound)
+}
+
+type Chicken struct {
+	Egg *Egg `wire:""`
+}
+
+type Egg struct {
+	Chicken *Chicken `wire:""`
+}
+
+func TestCircularDependency(t *testing.T) {
+	di := picodi.New()
+	require.NoError(t, di.Providers(&Chicken{}, &Egg{}))
+
+	var c Chicken
+	require.ErrorIs(t, di.DryRun(&c), picodi.ErrCircularDependency)
+	require.ErrorIs(t, di.Wire(&c), picodi.ErrCircularDependency)
+}
+
+type Cleanable struct {
+	Message Message `wire:""`
+	log     *[]string
+}
+
+func (c *Cleanable) AfterWire() (picodi.Clean, error) {
+	return func() { *c.log = append(*c.log, "target") }, nil
+}
+
+func TestCleanOrderAndTopLevelCleans(t *testing.T) {
+	var log []string
+	di := picodi.New()
+	require.NoError(t, di.Providers(
+		func() (Message, picodi.Clean) {
+			return "hi", func() { log = append(log, "message") }
+		},
+		func(m Message) (*GreeterImpl, picodi.Clean) {
+			return &GreeterImpl{Message: m}, func() { log = append(log, "greeter") }
+		},
+	))
+	require.NoError(t, di.TransientProviders(func(g Greeter) (*Event, picodi.Clean) {
+		return &Event{Greeter: g}, func() { log = append(log, "event") }
+	}))
+
+	require.NoError(t, di.Wire(func(e *Event) {}))
+	require.NoError(t, di.Wire(&Cleanable{log: &log}))
+
+	di.Destroy()
+	// dependents are cleaned before their dependencies, each one only once
+	require.Equal(t, []string{"target", "event", "greeter", "message"}, log)
+}
+
+func TestFailedWiringDoesNotCleanSharedSingletons(t *testing.T) {
+	cleaned := 0
+	di := picodi.New()
+	require.NoError(t, di.Providers(func() (Message, picodi.Clean) {
+		return "hi", func() { cleaned++ }
+	}))
+
+	_, err := picodi.GetByType[Message](di)
+	require.NoError(t, err)
+
+	// the singleton is in use, so a failing dependent must not clean it
+	err = di.Wire(func(m Message, missing *Level3) {})
+	require.ErrorIs(t, err, picodi.ErrProviderNotFound)
+	require.Equal(t, 0, cleaned)
+
+	di.Destroy()
+	require.Equal(t, 1, cleaned)
+}
