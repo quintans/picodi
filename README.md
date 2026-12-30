@@ -38,8 +38,8 @@ To inject `Foo` into `Bar`, we define providers:
 
 ```go
 di := picodi.New()
-di.Providers(&Foo{"Foo"})
-di.Providers(&Bar{}) // Foo field will be automatically injected
+di.Providers(Foo{"Foo"})
+di.Providers(Bar{}) // Foo field will be automatically injected
 ```
 
 Then we wire the dependencies:
